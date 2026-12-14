@@ -1,0 +1,1094 @@
+<!DOCTYPE html>
+<!--
+  CHAKULA RESCUE, the phone app (PWA) version.
+  A NAIROlab shop where Nairobi sellers clear unsold food before closing, with AI search.
+  It lives in a folder with manifest.json, sw.js, icon-192.png and icon-512.png, and must be named index.html.
+  This page follows the Nairobi Kicks PWA example and makes the same six changes
+  (search for "PWA" to find each one):
+
+  1. <head>: the manifest link, the theme-color line and the icon link.
+  2. CSS: one @media (max-width: 600px) block for phones.
+  3. Core: the NAIROlab core v2 block, copied exactly. The saved-data key includes the page's address.
+  4. Results view: opening results adds a history step, so the phone's Back button returns to the
+     catalogue instead of closing the app. The "Back" button calls history.back().
+     The product info popup also adds a history step, so Back closes the popup first.
+  5. AI server: the page connects by itself when its address ends in ?server=<tunnel URL>
+     (from the QR code in Colab), retrying for about 15 s, and reconnects to the last URL when the app opens.
+     Once connected on a phone, the URL box hides; tap "AI online" to show it again.
+  6. Last lines: register sw.js (only when the page is on a website, not double-clicked).
+
+  Beyond the six changes, this version adds (all outside the core block):
+  - Filters (category, diet), sorting, and tap-to-search example questions.
+  - "Reserve one" on every card. It lowers left_today through AI.sql.updateRow (so the AI sees the same stock)
+    and keeps a "My pick-ups" list on this phone. It is a demo: the seller is not notified.
+  - A simple word search that takes over when the AI server can't be reached, so searching never dead-ends.
+  - An "Install app" button, an offline notice, and a "Ends in" countdown (updated every minute) on tickets closing within 3 hours.
+  - Tap any food card (or its "Dates, ingredients & allergens" button) to see manufacture date, sell-by date,
+    ingredients, allergens, and storage info.
+  - The "How the AI search works" box (above the footer) holds the Colab notebook's intro text.
+  The items are all in CATALOGUE_CSV (sample items: replace them with your own sellers' food).
+  Dates in the catalogue are written as TODAY, TODAY-3, TODAY+1 (optionally followed by a time) and are filled in
+  with real dates when the page opens, so the sample food never looks expired.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chakula Rescue</title>
+<!-- PWA 1: the app's name, icon and colours, and the colour of the phone's top bar -->
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#EEF2E6">
+<link rel="icon" href="icon-192.png">
+<script src="https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/sql-wasm.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;800&family=Figtree:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #EEF2E6; --panel: #FFFFFF; --panel-2: #E3EAD6; --ink: #14281D; --muted: #55665A;
+    --accent: #1B6B3A; --accent-ink: #FFFFFF; --line: #CAD6BE; --sale: #C8321F; --mango: #FFB81C;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font-family: Figtree, "Segoe UI", Arial, sans-serif; }
+  button, input { font: inherit; }
+  .hidden { display: none !important; }
+
+  /* Header */
+  header { position: sticky; top: 0; z-index: 10; background: rgba(238,242,230,.92); backdrop-filter: blur(10px);
+           border-bottom: 1px solid var(--line); }
+  .bar { max-width: 1180px; margin: 0 auto; padding: 14px 24px; display: flex; gap: 16px; align-items: center; }
+  .logo { font-family: "Bricolage Grotesque", Georgia, sans-serif; font-weight: 800; font-size: 22px; white-space: nowrap;
+          display: flex; align-items: center; gap: 8px; }
+  .logo::before { content: ""; width: 14px; height: 14px; border-radius: 50%; background: var(--mango); box-shadow: 0 0 0 3px var(--accent); }
+  .search { flex: 1; display: flex; background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 4px; }
+  .search input { flex: 1; min-width: 0; background: transparent; border: none; color: var(--ink); padding: 8px 14px; outline: none; }
+  .search button { background: var(--accent); color: var(--accent-ink); border: none; border-radius: 999px; padding: 8px 20px;
+                   font-weight: 600; cursor: pointer; }
+  button:focus-visible, input:focus-visible, summary:focus-visible, select:focus-visible { outline: 3px solid var(--mango); outline-offset: 2px; }
+
+  main { max-width: 1180px; margin: 0 auto; padding: 24px; }
+
+  /* Hero */
+  .hero { padding: 36px 0 20px; }
+  .hero h1 { font-family: "Bricolage Grotesque", Georgia, sans-serif; font-weight: 800; font-size: clamp(32px, 5.5vw, 56px);
+             line-height: 1.04; margin: 0 0 14px; max-width: 14em; }
+  .hero p { color: var(--muted); font-size: 18px; line-height: 1.5; margin: 0; max-width: 34em; }
+
+  /* Category chips */
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; margin: 24px 0 16px; }
+  .chip { background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 999px; padding: 8px 16px;
+          cursor: pointer; text-transform: capitalize; }
+  .chip.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  .count { color: var(--muted); font-size: 14px; margin-bottom: 12px; }
+
+  /* Cards: each one is a pick-up ticket */
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(236px, 1fr)); gap: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 16px 16px 0; position: relative;
+          display: flex; flex-direction: column; gap: 6px; overflow: hidden; cursor: pointer; }
+  .pic { height: 140px; border-radius: 10px; display: flex; align-items: center; justify-content: center; font-size: 68px;
+         background: var(--panel-2); overflow: hidden; }
+  .pic img { width: 100%; height: 100%; object-fit: cover; }
+  .badge { position: absolute; top: 24px; left: 24px; background: var(--sale); color: white; font-size: 12px; font-weight: 600;
+           border-radius: 6px; padding: 3px 8px; }
+  .tag { position: absolute; top: 24px; right: 24px; background: rgba(255,255,255,.88); color: var(--ink); font-size: 12px;
+         border-radius: 6px; padding: 3px 8px; text-transform: capitalize; }
+  .title { font-family: "Bricolage Grotesque", Georgia, sans-serif; font-weight: 600; font-size: 19px; line-height: 1.2; margin-top: 6px; }
+  .sub { color: var(--muted); font-size: 14px; }
+  .price { font-family: "Bricolage Grotesque", Georgia, sans-serif; font-size: 23px; font-weight: 800; color: var(--accent); margin-top: 2px; }
+  .was { color: var(--muted); font-size: 13px; text-decoration: line-through; margin-left: 8px; font-weight: 400; white-space: nowrap;
+         font-family: Figtree, sans-serif; }
+  .meta { color: var(--muted); font-size: 14px; }
+  .info-link { align-self: flex-start; background: none; border: none; padding: 2px 0; cursor: pointer; text-align: left;
+               color: var(--accent); font-size: 13px; font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
+  .extra { align-self: flex-start; background: var(--panel-2); color: var(--accent); font-size: 12px; border-radius: 6px; padding: 2px 8px; }
+  .stub { position: relative; margin: 10px -16px 0; padding: 12px 16px; border-top: 2px dashed var(--line); background: #FFF6DB;
+          display: flex; justify-content: space-between; gap: 8px; font-size: 14px; }
+  .stub::before, .stub::after { content: ""; position: absolute; top: -10px; width: 18px; height: 18px; border-radius: 50%; background: var(--bg); }
+  .stub::before { left: -9px; } .stub::after { right: -9px; }
+  .by { font-weight: 600; }
+  .left { color: var(--muted); white-space: nowrap; }
+  .left.low { color: var(--sale); font-weight: 600; }
+
+  /* Product info modal */
+  .modal-bg { position: fixed; inset: 0; z-index: 30; background: rgba(20, 40, 29, .55); display: flex;
+              align-items: center; justify-content: center; padding: 16px; }
+  .modal { width: 100%; max-width: 540px; max-height: 90vh; overflow-y: auto; background: var(--panel);
+           border: 1px solid var(--line); border-radius: 18px; padding: 20px; }
+  .modal-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 14px; }
+  .modal-title { font-family: "Bricolage Grotesque", Georgia, sans-serif; font-weight: 800; font-size: 24px; margin: 0; }
+  .modal-close { background: var(--panel-2); color: var(--ink); border: 1px solid var(--line); border-radius: 999px;
+                 padding: 6px 14px; cursor: pointer; font-weight: 600; }
+  .modal-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 12px 0; }
+  .modal-cell { background: var(--bg); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+  .modal-cell .lbl { color: var(--muted); font-size: 12px; font-weight: 600; }
+  .modal-cell .val { font-size: 15px; font-weight: 600; margin-top: 2px; }
+  .modal-sec { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin-top: 10px; }
+  .modal-sec .lbl { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
+  .modal-sec .val { font-size: 15px; line-height: 1.5; margin-top: 4px; }
+
+  /* Results */
+  .back { background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 999px; padding: 10px 18px;
+          cursor: pointer; margin: 8px 0 20px; }
+  .back:hover { border-color: var(--accent); }
+  .answer { background: var(--panel); border: 1px solid var(--line); border-left: 5px solid var(--accent); border-radius: 10px;
+            padding: 16px 18px; font-size: 17px; line-height: 1.5; margin-bottom: 20px; white-space: pre-wrap; }
+  details { margin-top: 20px; color: var(--muted); }
+  pre { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; color: var(--ink);
+        white-space: pre-wrap; font-family: Consolas, monospace; }
+  .ai { display: flex; gap: 6px; align-items: center; }
+  .ai input { width: 230px; background: var(--panel); border: 1px solid var(--line); border-radius: 999px; color: var(--ink);
+              padding: 8px 12px; font-size: 13px; }
+  .ai button { background: transparent; color: var(--ink); border: 1px solid var(--line); border-radius: 999px; padding: 7px 12px;
+               cursor: pointer; font-size: 13px; }
+  .ai button:hover { border-color: var(--accent); }
+  .think { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; white-space: nowrap; cursor: pointer; }
+  .think input { accent-color: var(--accent); }
+  .timing { color: var(--muted); font-size: 13px; margin: -8px 0 16px; }
+  #status { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  #status.good { color: var(--accent); font-weight: 600; }
+  #status.bad { color: var(--sale); }
+  .about { margin-top: 36px; color: var(--muted); }
+  .about summary { cursor: pointer; font-weight: 600; color: var(--ink); }
+  .about p { line-height: 1.55; max-width: 40em; }
+  .about pre { font-family: Consolas, monospace; font-size: 13px; line-height: 1.5; }
+  .about .warn { background: var(--panel); border: 1px solid var(--line); border-left: 5px solid var(--sale); border-radius: 10px;
+                 padding: 12px 14px; color: var(--ink); }
+  .netbar { background: var(--sale); color: #fff; text-align: center; padding: 8px 14px; font-size: 14px; }
+  .install { background: var(--mango); color: var(--ink); border: none; border-radius: 999px; padding: 8px 14px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+  .sugg { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 22px 0 0; }
+  .sugg > span { color: var(--muted); font-size: 14px; margin-right: 2px; }
+  .sg { background: var(--panel); color: var(--ink); border: 1px dashed var(--accent); border-radius: 999px; padding: 8px 14px; cursor: pointer; font-size: 14px; }
+  .sg:hover { background: var(--panel-2); }
+  .chips.diets { margin: 0 0 14px; }
+  .chips.diets .chip { padding: 6px 14px; font-size: 14px; }
+  .chip.on.diet-on { background: var(--ink); border-color: var(--ink); color: #fff; }
+  .controls { display: flex; justify-content: space-between; align-items: center; gap: 10px 14px; flex-wrap: wrap; margin-bottom: 12px; }
+  .controls .count { margin: 0; }
+  .tools { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .sortlabel { color: var(--muted); font-size: 14px; display: flex; align-items: center; gap: 6px; }
+  .sortlabel select { background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 999px; padding: 8px 12px; font-size: 14px; }
+  .pickbtn { background: var(--ink); color: #fff; border: none; border-radius: 999px; padding: 9px 16px; cursor: pointer; font-weight: 600; }
+  .pickbtn span { background: var(--mango); color: var(--ink); border-radius: 999px; padding: 1px 8px; margin-left: 4px; }
+  .save { color: var(--accent); font-size: 13px; font-weight: 600; }
+  .reserve { margin-top: 8px; min-height: 44px; border-radius: 10px; border: 2px solid var(--accent); background: var(--accent); color: var(--accent-ink);
+             font-weight: 600; cursor: pointer; }
+  .reserve.on { background: transparent; color: var(--accent); }
+  .reserve:disabled { background: var(--panel-2); border-color: var(--line); color: var(--muted); cursor: default; }
+  .when { display: flex; flex-direction: column; gap: 2px; }
+  .soon { color: var(--sale); font-size: 13px; font-weight: 600; }
+  .empty { color: var(--muted); font-size: 16px; line-height: 1.5; padding: 24px 0; }
+  .note { color: var(--muted); font-size: 14px; line-height: 1.5; max-width: 40em; }
+  .pick { display: grid; grid-template-columns: auto 1fr auto; gap: 4px 14px; align-items: center; background: var(--panel); border: 1px solid var(--line);
+          border-radius: 14px; padding: 14px; margin-bottom: 10px; }
+  .pick .e { font-size: 38px; grid-row: span 2; }
+  .pick .n { font-family: "Bricolage Grotesque", Georgia, sans-serif; font-weight: 600; font-size: 18px; }
+  .pick .m { color: var(--muted); font-size: 14px; grid-column: 2; }
+  .pick .p { font-weight: 800; color: var(--accent); font-family: "Bricolage Grotesque", Georgia, sans-serif; font-size: 18px; text-align: right; }
+  .pick button { background: transparent; border: 1px solid var(--line); color: var(--ink); border-radius: 999px; padding: 8px 14px; cursor: pointer; min-height: 40px; }
+  .pick button:hover { border-color: var(--sale); color: var(--sale); }
+  .summary { background: var(--panel); border: 1px solid var(--line); border-left: 5px solid var(--mango); border-radius: 10px; padding: 14px 16px;
+             font-size: 17px; line-height: 1.5; margin: 16px 0; }
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; transition: none !important; } }
+  @media (max-width: 900px) { .bar { flex-wrap: wrap; } .ai { width: 100%; } .ai input { flex: 1; } }
+  /* PWA 2: phones */
+  @media (max-width: 600px) {
+    .bar { padding: 10px 14px; gap: 8px 10px; }
+    .logo { font-size: 18px; margin-right: auto; }
+    .search { order: 5; flex-basis: 100%; min-width: 0; }
+    .search input { font-size: 16px; }
+    .search button { padding: 10px 18px; }
+    .ai input { width: auto; min-width: 0; font-size: 16px; padding: 10px 12px; }
+    .ai button { padding: 10px 14px; }
+    body.online:not(.show-server) .ai { width: auto; }
+    body.online:not(.show-server) .ai input, body.online:not(.show-server) .ai button { display: none; }
+    #status { cursor: pointer; border: 1px solid var(--line); border-radius: 999px; padding: 7px 10px; background: var(--panel); }
+    main { padding: 14px; }
+    .hero { padding: 12px 0 2px; }
+    .hero h1 { font-size: 28px; }
+    .hero p { font-size: 15px; }
+    .chips { flex-wrap: nowrap; overflow-x: auto; margin: 14px -14px 12px; padding: 0 14px; scrollbar-width: none; }
+    .chip { white-space: nowrap; }
+    .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .card { padding: 10px 10px 0; border-radius: 14px; }
+    .pic { height: 92px; font-size: 48px; }
+    .badge { top: 16px; left: 16px; }
+    .tag { top: 16px; right: 16px; }
+    .title { font-size: 15px; }
+    .sub, .meta { font-size: 13px; }
+    .info-link { font-size: 12px; }
+    .price { font-size: 18px; }
+    .was { display: block; margin-left: 0; }
+    .stub { margin: 8px -10px 0; padding: 10px; flex-direction: column; gap: 2px; font-size: 13px; }
+    .answer { font-size: 15px; padding: 14px; }
+    .install { padding: 9px 12px; }
+    .sugg { flex-wrap: nowrap; overflow-x: auto; margin: 14px -14px 0; padding: 0 14px 4px; scrollbar-width: none; }
+    .sugg > span { white-space: nowrap; }
+    .sg { white-space: nowrap; min-height: 40px; }
+    .chips.diets { margin: 0 -14px 12px; }
+    .controls { align-items: stretch; flex-direction: column; }
+    .tools { justify-content: space-between; }
+    .sortlabel select { font-size: 16px; }
+    .pickbtn { min-height: 44px; }
+    .save { font-size: 12px; }
+    .reserve { font-size: 14px; padding: 6px; }
+    .pick { grid-template-columns: auto 1fr; padding: 12px; }
+    .pick .e { font-size: 32px; }
+    .pick .p { grid-column: 2; text-align: left; }
+    .pick button { grid-column: 1 / -1; }
+    .summary { font-size: 15px; }
+    .modal-grid { grid-template-columns: 1fr; }
+  }
+  footer { color: var(--muted); font-size: 13px; text-align: center; padding: 40px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div id="netbar" class="netbar hidden" role="status">You're offline. Browsing still works. AI search needs the server.</div>
+  <div class="bar">
+    <div class="logo">Chakula Rescue</div>
+    <div class="search">
+      <input id="question" placeholder="Try: vegan under 150">
+      <button id="ask">Search</button>
+    </div>
+    <button id="install" class="install hidden" type="button">Install app</button>
+    <label class="think" title="The AI reasons before searching: better results, but slower"><input type="checkbox" id="think"> 🧠 Think</label>
+    <div class="ai">
+      <input id="url" placeholder="AI server URL from Colab">
+      <button id="connect">Connect</button>
+      <span id="status">AI offline</span>
+    </div>
+  </div>
+</header>
+
+<main>
+  <!-- View 1: the catalogue -->
+  <section id="view-catalogue">
+    <div class="hero">
+      <h1>Food the shop couldn't sell today is yours for less tonight.</h1>
+      <p>Hot meals, bread and fresh produce from Nairobi sellers, priced down to clear before closing. Collect each one by the time on its ticket.</p>
+    </div>
+    <div class="sugg" id="sugg" aria-label="Example questions for the AI search"><span>Try asking:</span></div>
+    <div id="chips" class="chips" role="group" aria-label="Food type"></div>
+    <div id="diets" class="chips diets" role="group" aria-label="Diet"></div>
+    <div class="controls">
+      <div id="count" class="count" aria-live="polite"></div>
+      <div class="tools">
+        <label class="sortlabel">Sort
+          <select id="sort">
+            <option value="deal">Biggest discount</option>
+            <option value="price">Lowest price</option>
+            <option value="soon">Collect soonest</option>
+          </select>
+        </label>
+        <button id="pickBtn" class="pickbtn" type="button">🧾 My pick-ups <span id="pickCount">0</span></button>
+      </div>
+    </div>
+    <div id="grid" class="grid"></div>
+  </section>
+
+  <!-- View 2: search results -->
+  <section id="view-results" class="hidden">
+    <button class="back" id="back">← Back to all food</button>
+    <div id="answer" class="answer" aria-live="polite"></div>
+    <div id="timing" class="timing"></div>
+    <details id="thinkBox" class="hidden"><summary>What the AI was thinking</summary><pre id="thinking"></pre></details>
+    <div id="resultGrid" class="grid"></div>
+    <details id="sqlBox" class="hidden"><summary>How the AI found these (the SQL it wrote)</summary><pre id="sql"></pre></details>
+  </section>
+
+  <!-- View 3: my pick-ups -->
+  <section id="view-pickups" class="hidden">
+    <button class="back" id="backPicks">← Back to all food</button>
+    <h2 class="pick-h" style="font-family:'Bricolage Grotesque',Georgia,sans-serif;margin:0 0 6px">My pick-ups</h2>
+    <p class="note">This is a demo. Reservations are saved on this phone only, and the seller is not notified yet.</p>
+    <div id="pickSummary" class="summary hidden"></div>
+    <div id="pickList"></div>
+  </section>
+
+  <details class="about" id="about">
+    <summary>How the AI search works</summary>
+    <p>This app uses an <strong>AI server</strong> that runs in Google Colab. The notebook runs Ollama with qwen3:8b on the GPU and opens a
+       temporary public web address (a <em>tunnel</em>) to it. This app, running on your phone or laptop, sends its messages to that address.</p>
+    <pre>your laptop or phone (this app)  ──►  tunnel URL  ──►  Colab: Ollama + qwen3:8b on a T4</pre>
+    <p><strong>Runtime:</strong> T4 GPU. In the notebook, run section 1 (start Ollama) and section 2 (open the tunnel). Section 2 prints a
+       URL ending in <code>.trycloudflare.com</code>: paste it into the box at the top and press Connect.</p>
+    <p><strong>On a phone:</strong> set <code>APP_URL</code> in section 0 to this app's address, then run section 2b. Scan its QR code
+       with the phone's camera: the app opens and connects by itself. Run 2b again whenever the tunnel URL changes.</p>
+    <p><strong>Staying connected:</strong> run section 3 every 3 to 5 minutes so Colab doesn't time out. Run section 4 to close the
+       tunnel when you're done.</p>
+    <p class="warn">⚠️ <strong>Anyone who has the URL can use this server</strong> (and its GPU) while the notebook runs. Share it only
+       with your group, and stop the tunnel when you're done. The URL changes every time you start it. The QR code contains the
+       server address too, so don't post a photo of it.</p>
+  </details>
+
+  <footer>Chakula Rescue · chakula kizuri, bei nafuu · a NAIROlab demo shop · prices in KSh</footer>
+</main>
+
+<!-- Product details modal -->
+<div id="infoModal" class="modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="infoTitle">
+  <div class="modal">
+    <div class="modal-head">
+      <div>
+        <h2 id="infoTitle" class="modal-title"></h2>
+        <div id="infoSub" class="sub"></div>
+      </div>
+      <button id="infoClose" class="modal-close" type="button">Close</button>
+    </div>
+    <div id="infoPrice" class="price"></div>
+    <div class="modal-grid">
+      <div class="modal-cell"><div class="lbl">Manufactured date</div><div id="infoMfg" class="val"></div></div>
+      <div class="modal-cell"><div class="lbl">Sell-by date</div><div id="infoSellBy" class="val"></div></div>
+      <div class="modal-cell"><div class="lbl">Collect by</div><div id="infoCollect" class="val"></div></div>
+      <div class="modal-cell"><div class="lbl">Portions left</div><div id="infoLeft" class="val"></div></div>
+    </div>
+    <div class="modal-sec"><div class="lbl">Ingredients</div><div id="infoIngredients" class="val"></div></div>
+    <div class="modal-sec"><div class="lbl">Allergens</div><div id="infoAllergens" class="val"></div></div>
+    <div class="modal-sec"><div class="lbl">Product &amp; storage info</div><div id="infoStorage" class="val"></div></div>
+  </div>
+</div>
+
+<script>
+/* ═══════════════════════════ NAIROLAB CORE — START ═══════════════════════════
+   Shared functions for NAIROlab apps (core v2). Don't edit this block: build on it. */
+const AI = (() => {
+  let BASE = "";
+  const STORE_KEY = "nairolab_table:" + location.pathname.replace(/index\.html$/, "");   // one saved table per app
+  const SQLJS_FILES = "https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/";
+  const settings = { chatModel: "qwen3:8b", temperature: 0.2, think: false };   // think: reason before answering (slower)
+
+  // ── Talking to the server ──────────────────────────────────────────────
+  async function request(path, body) {
+    if (!BASE) throw new Error("Not connected. Paste the tunnel URL and press Connect.");
+    const options = body === undefined ? {} :
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+    const reply = await fetch(BASE + path, options);
+    if (!reply.ok) throw new Error("HTTP " + reply.status + " from " + path + ": " + (await reply.text()).slice(0, 200));
+    return reply;
+  }
+
+  async function connect(url) {
+    const clean = String(url || "").trim().replace(/\/+$/, "");
+    if (!/^https?:\/\//.test(clean)) throw new Error("The URL must start with https://");
+    BASE = clean;
+    try {
+      const data = await (await request("/api/tags")).json();
+      return data.models.map((m) => m.name);
+    } catch (error) { BASE = ""; throw error; }
+  }
+
+  function cleanUp(text) {             // remove <think>…</think> in case thinking wasn't switched off
+    return text.replace(/<think>[\s\S]*?(<\/think>|$)/g, "").trim();
+  }
+
+  // onThinking(textSoFar) streams the model's reasoning when thinking is on
+  async function chat(messages, { system, onToken, onThinking, think = settings.think } = {}) {
+    const all = system ? [{ role: "system", content: system }, ...messages] : messages;
+    const reply = await request("/api/chat", {
+      model: settings.chatModel, messages: all, stream: true, think: Boolean(think),
+      options: { temperature: settings.temperature },
+    });
+    const reader = reply.body.getReader();          // Ollama sends one JSON object per line
+    const decoder = new TextDecoder();
+    let pending = "", text = "", thinking = "";
+    const take = (line) => {
+      if (!line.trim()) return;
+      const chunk = JSON.parse(line);
+      if (chunk.error) throw new Error(chunk.error);
+      const message = chunk.message || {};
+      if (message.thinking) { thinking += message.thinking; if (onThinking) onThinking(thinking); }
+      text += message.content || "";
+      if (message.content && onToken) onToken(cleanUp(text));
+    };
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      pending += decoder.decode(value, { stream: true });
+      const lines = pending.split("\n");
+      pending = lines.pop();
+      lines.forEach(take);
+    }
+    take(pending);
+    return cleanUp(text);
+  }
+
+  const ask = (prompt, options) => chat([{ role: "user", content: prompt }], options);
+
+  function explain(error) {
+    const text = String((error && error.message) || error);
+    if (/Failed to fetch|NetworkError|Load failed|fetch failed/.test(text))
+      return "Could not reach the server. Check the URL, that the Colab cell is still running, and that this is the newest tunnel URL.";
+    if (text.includes("HTTP 403")) return "The server refused the request (403). Check the Colab notebook's OLLAMA_ORIGINS and host-header settings.";
+    if (/model .*not found/i.test(text)) return "The server doesn't have that model. Pull it in Colab first. (" + text + ")";
+    return text;
+  }
+
+  // ── SQL: one table in an SQLite database inside the browser ────────────
+  const sql = {
+    SQL: null, db: null, table: null, columns: [], types: [], numberColumns: [], source: "", computed: {},
+    exampleRows: 0,       // rows of real data shown to the AI. Small models tend to copy them as filters, so 0 by default.
+
+    // Open the page's catalogue. Edits saved on this laptop are kept, unless the page's CSV has changed.
+    // computed = { column_name: "SQL formula" } adds columns SQLite works out from the others.
+    async open(tableName, csvText, { computed = {} } = {}) {
+      this.computed = computed;
+      const source = fingerprint(csvText);
+      let saved = null;
+      try { saved = JSON.parse(localStorage.getItem(STORE_KEY)); } catch (e) {}
+      if (saved && saved.table === tableName && saved.source === source) {
+        try { return { ...(await this.loadCSV(tableName, saved.csv, source)), restored: true }; } catch (e) {}
+      }
+      return { ...(await this.loadCSV(tableName, csvText, source)), restored: false };
+    },
+
+    async loadCSV(tableName, csvText, source = fingerprint(csvText)) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tableName)) throw new Error("Table name: letters, digits and _ only.");
+      if (!this.SQL) this.SQL = await initSqlJs({ locateFile: (file) => SQLJS_FILES + file });
+      const lines = csvText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      if (lines.length < 2) throw new Error("The CSV needs a header line and at least one row.");
+      const columns = lines[0].split(",").map((c) => c.trim().toLowerCase().replace(/[^a-z0-9_]+/g, "_"));
+      const rows = lines.slice(1).map((l) => l.split(",").map((v) => v.trim()));
+      const bad = rows.findIndex((r) => r.length !== columns.length);
+      if (bad >= 0) throw new Error("Row " + (bad + 2) + " has " + rows[bad].length + " values, but there are " + columns.length + " columns.");
+
+      const isNumber = (v) => /^-?\d+(\.\d+)?$/.test(v);
+      const types = columns.map((_, i) => {
+        const values = rows.map((r) => r[i]).filter((v) => v !== "");
+        if (values.length && values.every((v) => /^-?\d+$/.test(v))) return "INTEGER";
+        if (values.length && values.every(isNumber)) return "REAL";
+        return "TEXT";
+      });
+
+      this.db = new this.SQL.Database();
+      this.db.run("CREATE TABLE " + tableName + " (" + columns.map((c, i) => c + " " + types[i]).join(", ") + ")");
+      this.table = tableName;
+      this.source = source;
+      this.columns = columns;
+      this.types = types;
+      this.numberColumns = columns.filter((_, i) => types[i] !== "TEXT");
+      const marks = columns.map(() => "?").join(", ");
+      for (const r of rows) this.db.run("INSERT INTO " + tableName + " (" + columns.join(", ") + ") VALUES (" + marks + ")", this.convert(r));
+      for (const [name, formula] of Object.entries(this.computed)) {     // e.g. final_price from price and discount
+        if (!/^[a-z_][a-z0-9_]*$/.test(name)) throw new Error("Computed column names: lower-case letters, digits and _ only.");
+        try { this.db.run("ALTER TABLE " + tableName + " ADD COLUMN " + name + " REAL GENERATED ALWAYS AS (" + formula + ") VIRTUAL"); }
+        catch (error) { throw new Error("Computed column " + name + ": " + error.message); }
+      }
+      this.save();
+      return { columns, rowCount: rows.length };
+    },
+
+    // Turn typed-in text into the right kind of value for each column (or stop with a clear message)
+    convert(values) {
+      if (values.length !== this.columns.length) throw new Error("Expected " + this.columns.length + " values.");
+      return values.map((value, i) => {
+        const v = String(value ?? "").trim();
+        if (v.includes(",")) throw new Error(this.columns[i] + ": commas aren't allowed in values.");
+        if (v === "") return null;
+        if (this.types[i] === "TEXT") return v;
+        if (!/^-?\d+(\.\d+)?$/.test(v)) throw new Error(this.columns[i] + " must be a number.");
+        return Number(v);
+      });
+    },
+
+    // ── Business edits: the page's own SQL, never the model's ──
+    rows() {                                  // every row, with SQLite's row id for editing and deleting
+      if (!this.db) return { columns: [], ids: [], rows: [] };
+      const res = this.db.exec("SELECT rowid, " + this.columns.join(", ") + " FROM " + this.table);
+      const values = res.length ? res[0].values : [];
+      return { columns: this.columns, ids: values.map((r) => r[0]), rows: values.map((r) => r.slice(1)) };
+    },
+    addRow(values) {
+      if (!this.db) throw new Error("No table yet. Load a CSV first.");
+      this.db.run("INSERT INTO " + this.table + " (" + this.columns.join(", ") + ") VALUES (" + this.columns.map(() => "?").join(", ") + ")", this.convert(values));
+      this.save();
+    },
+    updateRow(id, values) {
+      this.db.run("UPDATE " + this.table + " SET " + this.columns.map((c) => c + " = ?").join(", ") + " WHERE rowid = ?",
+                  [...this.convert(values), id]);
+      this.save();
+    },
+    deleteRow(id) {
+      this.db.run("DELETE FROM " + this.table + " WHERE rowid = ?", [id]);
+      this.save();
+    },
+    toCSV() {
+      const { columns, rows } = this.rows();
+      return [columns.join(", "), ...rows.map((r) => r.map((v) => v ?? "").join(", "))].join("\n");
+    },
+
+    // ── Saved on this laptop, so a page refresh keeps the data ──
+    save() {
+      try { localStorage.setItem(STORE_KEY, JSON.stringify({ table: this.table, source: this.source, csv: this.toCSV() })); } catch (e) {}
+    },
+    async restore() {                          // reload the saved table, if there is one
+      let saved = null;
+      try { saved = JSON.parse(localStorage.getItem(STORE_KEY)); } catch (e) {}
+      if (!saved || !saved.table) return null;
+      try { return await this.loadCSV(saved.table, saved.csv, saved.source); } catch (e) { return null; }   // e.g. every row was deleted
+    },
+    forget() {
+      try { localStorage.removeItem(STORE_KEY); } catch (e) {}
+      this.db = null; this.table = null; this.columns = []; this.types = []; this.numberColumns = [];
+    },
+
+    run(query) {
+      if (!this.db) throw new Error("No table yet. Load a CSV first.");
+      if (!isSingleSelect(query)) throw new Error("Blocked: only a single SELECT query is allowed.");
+      this.db.exec("PRAGMA query_only = 1");               // the database refuses any change
+      try {
+        const result = this.db.exec(query);
+        return result.length ? { columns: result[0].columns, rows: result[0].values } : { columns: [], rows: [] };
+      } finally {
+        this.db.exec("PRAGMA query_only = 0");
+      }
+    },
+
+    describe() {
+      if (!this.db) return "";
+      const schema = this.db.exec("SELECT sql FROM sqlite_master WHERE name = '" + this.table + "'")[0].values[0][0];
+      const lines = [schema, ""];
+      if (this.exampleRows > 0) {
+        const sample = this.db.exec("SELECT * FROM " + this.table + " LIMIT " + Number(this.exampleRows))[0];
+        if (sample) lines.push("Example rows (they show the format only, not what the customer wants):",
+                               sample.columns.join(" | "), ...sample.values.map((r) => r.join(" | ")), "");
+      }
+      for (const c of this.columns) {
+        if (this.numberColumns.includes(c)) continue;
+        const res = this.db.exec("SELECT DISTINCT " + c + " FROM " + this.table + " WHERE " + c + " IS NOT NULL LIMIT 16");
+        const values = res.length ? res[0].values.map((v) => v[0]) : [];
+        if (values.length && values.length <= 15) lines.push("Values in " + c + ": " + values.sort().join(", "));
+      }
+      return lines.join("\n");
+    },
+
+    // Thinking (AI.settings.think) is used for writing the SQL, the hard step. The summary never thinks.
+    async answer(question, { rules = "", onToken, onThinking, wholeRows = false } = {}) {
+      const whole = wholeRows ? "\n- Start the query with SELECT * so every column is returned." : "";
+      if (!this.db) return { sql: "", columns: [], rows: [], answer: "", error: "No table yet. Load a CSV first." };
+      const reply = await ask(`You write SQLite queries.
+The table:
+${this.describe()}
+
+Rules:
+${rules}
+- Today's date is ${new Date().toISOString().slice(0, 10)}.
+- Match text with LIKE so capital letters and spelling slips still match.
+- Use only the columns listed in the table above.
+- Only add conditions that the question asks for.
+- Return at most 20 rows.${whole}
+- Reply with ONE SQLite SELECT query and nothing else.
+
+Question: ${question}`, { onThinking });                                    // 1. the model writes SQL
+      const query = extractSQL(reply);
+      let result;
+      try { result = this.run(query); }                                     // 2. the app runs it, read-only
+      catch (error) { return { sql: query, columns: [], rows: [], answer: "", error: String(error.message || error) }; }
+      if (!result.rows.length) return { sql: query, ...result, answer: "No matches.", error: "" };
+      const table = [result.columns.join(" | "), ...result.rows.map((r) => r.join(" | "))].join("\n");
+      const answer = await ask(`Question: ${question}
+Results from the database:
+${table}
+
+Using only these results, answer in 2-3 short, friendly sentences.`, { onToken, think: false });   // 3. the model sums up
+      return { sql: query, ...result, answer, error: "" };
+    },
+  };
+
+  function fingerprint(text) {               // a short code that changes whenever the text changes
+    let h = 5381;
+    for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+    return h.toString(36) + "-" + text.length;
+  }
+
+  function extractSQL(text) {
+    const fenced = text.match(/```(?:sql)?\s*([\s\S]*?)```/i);
+    return (fenced ? fenced[1] : text).trim().replace(/;\s*$/, "").trim();
+  }
+  function isSingleSelect(query) {
+    const first = (query.trim().split(/\s+/)[0] || "").toUpperCase();
+    return (first === "SELECT" || first === "WITH") && !query.includes(";");
+  }
+
+  return { settings, connect, chat, ask, explain, sql, extractSQL, isSingleSelect };
+})();
+/* ════════════════════════════ NAIROLAB CORE — END ════════════════════════════ */
+</script>
+
+<script>
+/* ═══ 1. THE CATALOGUE: one item per line. First line = column names. No commas inside values. ═══
+   The picture can be an emoji or a web address starting with https://
+   Dates: TODAY, TODAY-3 (3 days ago) or TODAY+1 (tomorrow), optionally followed by a time like 11:00.
+   They become real dates when the page opens. You can also type ordinary dates like 2026-12-20. */
+const CATALOGUE_TEMPLATE = `image, name, category, shop, area, diet, left_today, collect_by, price_ksh, discount_percent, mfg_date, sell_by_date, ingredients, allergens, storage_notes
+🍛, Beef Pilau Box, hot meals, Pilau Palace, Eastleigh, halal, 8, 20:30, 400, 40, TODAY 11:00, TODAY, Basmati rice; halal beef; pilau masala; onions; garlic; ginger; cooking oil, None listed (spice blend), Keep warm or chill below 4°C after pick-up
+🍲, Githeri Special, hot meals, Mama Njeri Kitchen, Kawangware, vegan, 12, 19:00, 200, 35, TODAY 09:30, TODAY, Maize; red kidney beans; tomatoes; onions; coriander; salt; oil, None listed, Reheat thoroughly until piping hot before eating
+🍗, Chapati and Chicken Stew, hot meals, Kilimani Grill, Kilimani, halal, 5, 21:00, 550, 45, TODAY 10:30, TODAY, Wheat flour chapatis; halal chicken; tomatoes; carrots; bell peppers; garlic; herbs, Gluten (wheat), Refrigerate if not eaten tonight; warm chapatis before serving
+🥘, Ugali Sukuma and Beans, hot meals, Mama Njeri Kitchen, Kawangware, vegan, 10, 19:00, 180, 30, TODAY 10:00, TODAY, White maize meal; sukuma wiki; beans; onions; tomatoes; oil, None listed, Eat warm or refrigerate and reheat within 24 hours
+🥐, Butter Croissants Bag of 4, bakery, Java Crumbs, Westlands, vegetarian, 10, 18:30, 600, 50, TODAY 06:30, TODAY+1, Wheat flour; butter; yeast; sugar; milk; salt; egg wash, Gluten (wheat); dairy; egg, Store sealed at room temperature for up to 24 hours
+🍞, Brown Bread Loaf, bakery, Karen Bakehouse, Karen, vegan, 14, 19:30, 120, 40, TODAY 06:00, TODAY+2, Whole wheat flour; water; yeast; sunflower oil; salt; sesame seeds, Gluten (wheat); sesame, Keep sealed in a cool dry place
+🍩, Mandazi Dozen, bakery, Mandazi Mart, Githurai, vegetarian, 6, 17:30, 150, 30, TODAY 07:00, TODAY+1, Wheat flour; coconut milk; sugar; baking powder; cardamom; oil, Gluten (wheat); coconut, Store in an airtight container at room temperature
+🥭, Mango Crate, produce, Wakulima Fresh, Marikiti, vegan, 9, 17:00, 700, 45, TODAY-3, TODAY+3, Ripe Kenyan mangoes (12-15 fruits per crate), None listed, Keep unripe at room temp; chill ripe mangoes in fridge
+🥬, Sukuma Wiki Bundle, produce, Wakulima Fresh, Marikiti, vegan, 20, 17:00, 100, 40, TODAY 05:30, TODAY+2, Fresh collard greens (sukuma wiki), None listed, Rinse well before cooking; keep chilled
+🍅, Tomato Tray, produce, Marikiti Greens, Marikiti, vegan, 7, 17:00, 350, 50, TODAY-2, TODAY+3, Fresh field tomatoes, None listed, Keep in a cool airy spot or fridge drawer
+🥟, Samosa Pack of 6, snacks, Samosa Stop, CBD, halal, 15, 18:00, 300, 40, TODAY 10:00, TODAY, Wheat pastry; halal spiced minced beef or lentils; onions; coriander; oil, Gluten (wheat), Keep warm or reheat in oven/air fryer
+🍟, Masala Chips Bowl, snacks, Chips Corner, Roysambu, vegetarian, 3, 21:30, 250, 30, TODAY 11:30, TODAY, Fresh potatoes; masala spices; chilli; lime; coriander; oil, None listed, Best eaten fresh while crisp
+🍖, Nyama Choma Plate, hot meals, Roast Zone, Ngong Road, halal, 4, 22:00, 700, 40, TODAY 11:00, TODAY, Halal goat/beef ribs; salt; black pepper; kachumbari (tomato; onion; chilli; coriander), None listed, Consume same evening or chill and reheat thoroughly
+🥞, Pancake Stack of 3, bakery, Karen Bakehouse, Karen, vegetarian, 8, 19:30, 220, 45, TODAY 07:30, TODAY+1, Wheat flour; eggs; milk; baking powder; sugar; butter; honey, Gluten (wheat); egg; dairy, Refrigerate leftovers and warm gently before eating
+🧃, Passion Juice Jug, drinks, Juice Junction, Westlands, vegan, 8, 20:00, 250, 40, TODAY 08:00, TODAY+1, Passion fruit pulp; filtered water; sugar, None listed, Keep refrigerated at or below 4°C; drink within 24 hours
+☕, Chai Masala Flask, drinks, Chai Mama, CBD, vegetarian, 6, 19:30, 200, 35, TODAY 08:30, TODAY, Black tea; whole milk; ginger; cinnamon; cardamom; sugar, Dairy (milk), Keep insulated flask closed; drink warm same day`;
+
+// Fill in TODAY, TODAY+n and TODAY-n with real dates (YYYY-MM-DD, this phone's local date).
+// The CSV text changes each day, so the core starts each day with fresh stock and the pick-ups list is cleared.
+function fillDates(text, now = new Date()) {
+  const ymd = (d) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  return text.replace(/\bTODAY(?:([+-])(\d+))?\b/g, (_, sign, n) => {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    if (sign) d.setDate(d.getDate() + (sign === "+" ? 1 : -1) * Number(n));
+    return ymd(d);
+  });
+}
+const CATALOGUE_CSV = fillDates(CATALOGUE_TEMPLATE);
+
+/* ═══ 2. WHICH COLUMN GOES WHERE ON A CARD ═══ */
+const CARD = {
+  image: "image", title: "name", subtitle: "shop", tag: "diet",
+  price: "price_ksh", discount: "discount_percent",
+  details: ["area"],
+  collectBy: "collect_by", left: "left_today", pickup: "area",
+  category: "category",
+  mfg: "mfg_date", sellBy: "sell_by_date",
+  ingredients: "ingredients", allergens: "allergens", storage: "storage_notes",
+};
+const MONEY = (n) => "KSh " + Math.round(n).toLocaleString();
+
+/* ═══ 3. THE DATA: the NAIROlab core keeps the catalogue in SQLite ═══ */
+const COMPUTED = { final_price: "price_ksh * (1 - discount_percent / 100.0)" };
+
+const RULES = `- Prices are in Kenyan shillings (KSh). "10k" means 10000.
+- final_price is what the customer pays after the discount. Use it for any question about cost.
+- category is one of: hot meals, bakery, produce, snacks, drinks.
+- "Cheap" or "budget" means final_price under 200.
+- diet is one of: halal, vegan, vegetarian. Vegan food is also vegetarian, so for vegetarian use diet IN ('vegetarian', 'vegan').
+- area is the neighbourhood where the food is collected.
+- collect_by is the latest pick-up time as 24-hour text like 20:30. "After 8pm" means collect_by >= '20:00'. "Before 6pm" means collect_by <= '18:00'.
+- mfg_date is when the item was made/prepared, sell_by_date is the sell-by date, ingredients lists ingredients, allergens lists allergens, and storage_notes gives storage info.
+- left_today is how many portions are left. Food is available when left_today > 0.`;
+
+let ITEMS = [];
+function toItems(columns, rows) {
+  return rows.map((r) => Object.fromEntries(columns.map((c, i) => [c, r[i]])));
+}
+function catalogueItems() {
+  const { columns, ids, rows } = AI.sql.rows();
+  return toItems(columns, rows).map((item, i) => ({ ...item, _id: ids[i] }));
+}
+async function loadCatalogue() {
+  try {
+    loadPicks();
+    const info = await AI.sql.open("items", CATALOGUE_CSV, { computed: COMPUTED });
+    if (!info.restored && PICKS.length) { PICKS = []; savePicks(); }
+    ITEMS = catalogueItems();
+    renderCatalogue();
+    renderPicks();
+  } catch (error) { $("count").textContent = AI.explain(error); }
+}
+
+/* Reservations: saved on this phone. Reserving lowers left_today through the core, so the AI sees the same stock. */
+const PICKS_KEY = "chakula_pickups:" + location.pathname.replace(/index\.html$/, "");
+let PICKS = [];
+function loadPicks() {
+  try { PICKS = JSON.parse(localStorage.getItem(PICKS_KEY)) || []; } catch (e) { PICKS = []; }
+  if (!Array.isArray(PICKS)) PICKS = [];
+}
+function savePicks() { try { localStorage.setItem(PICKS_KEY, JSON.stringify(PICKS)); } catch (e) {} }
+const finalPrice = (item) => Number(item[CARD.price]) * (1 - (Number(item[CARD.discount]) || 0) / 100);
+const isPicked = (name) => PICKS.some((p) => p.name === name);
+const liveItem = (name) => ITEMS.find((i) => i[CARD.title] === name);
+
+/* ═══ 4. SEARCH: the AI writes an SQL query, the core runs it read-only ═══ */
+function keywordSearch(question) {
+  const text = question.toLowerCase();
+  const skip = new Set(["the", "and", "for", "with", "any", "some", "show", "want", "need", "cheap", "cheapest", "best", "food", "get"]);
+  const cap = text.match(/(?:under|below|less than|within)\s*(?:ksh\s*)?(\d+(?:\.\d+)?)\s*(k?)/);
+  const limit = cap ? Number(cap[1]) * (cap[2] ? 1000 : 1) : null;
+  const words = text.replace(/(?:under|below|less than|within)\s*(?:ksh\s*)?\d+(?:\.\d+)?\s*k?/, " ")
+                    .split(/[^a-z0-9]+/).filter((w) => w.length > 2 && !skip.has(w));
+  const scored = ITEMS.filter((i) => limit === null || finalPrice(i) <= limit).map((item) => {
+    // Vegan food is also vegetarian, the same as the diet filter and the AI rules
+    const hay = (Object.values(item).join(" ") + (item[CARD.tag] === "vegan" ? " vegetarian" : "")).toLowerCase();
+    return { item, hits: words.filter((w) => hay.includes(w)).length };
+  }).filter((s) => words.length === 0 ? limit !== null : s.hits > 0)
+    .sort((a, b) => b.hits - a.hits || finalPrice(a.item) - finalPrice(b.item));
+  return scored.map((s) => s.item);
+}
+
+async function findItems(question) {
+  if (!document.body.classList.contains("online")) {
+    $("thinkBox").classList.add("hidden"); $("timing").textContent = "";
+    const items = keywordSearch(question);
+    return {
+      answer: "Could not reach the AI server, so this is a simple word search instead." +
+              (items.length ? " Found " + items.length + (items.length === 1 ? " deal." : " deals.") : " Nothing matched. Try a food, a place or a diet.") +
+              "\nConnect the AI to ask things like \"hot meals after 8pm\".",
+      items, sql: "", extras: [],
+    };
+  }
+  AI.settings.think = $("think").checked;
+  if (AI.settings.think) $("answer").textContent = "Thinking…";
+  $("thinking").textContent = ""; $("timing").textContent = "";
+  $("thinkBox").classList.toggle("hidden", !AI.settings.think);
+  const started = performance.now();
+  const r = await AI.sql.answer(question, { rules: RULES, wholeRows: true,
+                                           onToken: (text) => $("answer").textContent = text,
+                                           onThinking: (text) => $("thinking").textContent = text });
+  $("timing").textContent = "Answered in " + ((performance.now() - started) / 1000).toFixed(1) + " s" +
+                            (AI.settings.think ? " with thinking on" : "");
+  return {
+    answer: r.error || r.answer,
+    items: toItems(r.columns, r.rows),
+    sql: r.sql,
+    extras: r.columns.filter((c) => !AI.sql.columns.includes(c) && !(c in AI.sql.computed)),
+  };
+}
+
+/* ═══ 5. THE PAGE: views, cards, chips, product info modal ═══ */
+const $ = (id) => document.getElementById(id);
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+
+let currentView = "catalogue";
+function show(view) {
+  currentView = view;
+  ["catalogue", "results", "pickups"].forEach((v) => $("view-" + v).classList.toggle("hidden", v !== view));
+  window.scrollTo(0, 0);
+}
+
+function endsIn(by) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(by ?? ""));
+  if (!m) return "";
+  const now = new Date();
+  const mins = Number(m[1]) * 60 + Number(m[2]) - (now.getHours() * 60 + now.getMinutes());
+  if (mins <= 0 || mins > 180) return "";
+  return "Ends in " + (mins >= 60 ? Math.floor(mins / 60) + "h " + (mins % 60) + "m" : mins + " min");
+}
+
+// The countdowns are worked out again every minute, so "Ends in 12 min" doesn't freeze
+function refreshCountdowns() {
+  document.querySelectorAll(".card .soon").forEach((span) => {
+    const text = endsIn(span.dataset.by);
+    span.textContent = text;
+    span.classList.toggle("hidden", !text);
+  });
+}
+setInterval(refreshCountdowns, 60000);
+
+/* Product info popup. PWA 4: it adds a history step, so the phone's Back button closes it first. */
+let infoReturnFocus = null;
+function openInfo(item) {
+  if (!item) return;
+  const off = Number(item[CARD.discount]) || 0;
+  const price = Number(item[CARD.price]) || 0;
+  $("infoTitle").textContent = (item[CARD.image] ? item[CARD.image] + " " : "") + (item[CARD.title] || "");
+  $("infoSub").textContent = [item[CARD.subtitle], item.area, item[CARD.category], item[CARD.tag]].filter(Boolean).join(" · ");
+  $("infoPrice").textContent = MONEY(price * (1 - off / 100)) + (off > 0 ? " (was " + MONEY(price) + ", -" + off + "%)" : "");
+  $("infoMfg").textContent = item[CARD.mfg] || "Not listed";
+  $("infoSellBy").textContent = item[CARD.sellBy] || "Not listed";
+  $("infoCollect").textContent = item[CARD.collectBy] || "Not listed";
+  $("infoLeft").textContent = item[CARD.left] != null ? (Number(item[CARD.left]) > 0 ? item[CARD.left] + " left" : "Sold out") : "Not listed";
+  $("infoIngredients").textContent = item[CARD.ingredients] || "Not listed";
+  $("infoAllergens").textContent = item[CARD.allergens] || "None listed";
+  $("infoStorage").textContent = item[CARD.storage] || "Not listed";
+  const wasOpen = !$("infoModal").classList.contains("hidden");
+  if (!wasOpen) {
+    infoReturnFocus = document.activeElement;
+    history.pushState({ view: currentView, modal: true }, "");
+  }
+  $("infoModal").classList.remove("hidden");
+  $("infoClose").focus();
+}
+
+function hideInfo() {
+  if ($("infoModal").classList.contains("hidden")) return false;
+  $("infoModal").classList.add("hidden");
+  if (infoReturnFocus && document.contains(infoReturnFocus)) infoReturnFocus.focus();
+  infoReturnFocus = null;
+  return true;
+}
+
+function closeInfo() {
+  if (history.state && history.state.modal) history.back();   // popstate hides the popup
+  else hideInfo();
+}
+
+$("infoClose").onclick = closeInfo;
+$("infoModal").onclick = (e) => { if (e.target === $("infoModal")) closeInfo(); };
+window.addEventListener("keydown", (e) => {
+  if ($("infoModal").classList.contains("hidden")) return;
+  if (e.key === "Escape") closeInfo();
+  if (e.key === "Tab") { e.preventDefault(); $("infoClose").focus(); }   // keep focus inside the popup
+});
+
+function card(item, extras = []) {
+  const div = el("div", "card");
+  const name = item[CARD.title];
+  div.dataset.name = name;
+  // AI results are a copy from when the query ran: show the current stock if this item is in the catalogue
+  const info = () => openInfo(liveItem(name) || item);
+  div.onclick = info;
+  const pic = el("div", "pic");
+  const picture = String(item[CARD.image] ?? "");
+  if (/^https?:\/\//.test(picture)) { const img = el("img"); img.src = picture; img.alt = name ?? ""; pic.appendChild(img); }
+  else { pic.textContent = picture; pic.setAttribute("role", "img"); pic.setAttribute("aria-label", name ?? ""); }
+  div.appendChild(pic);
+
+  const off = Number(item[CARD.discount]) || 0;
+  if (off > 0) div.appendChild(el("span", "badge", "-" + off + "%"));
+  if (item[CARD.tag]) div.appendChild(el("span", "tag", item[CARD.tag]));
+  div.appendChild(el("div", "title", name));
+  div.appendChild(el("div", "sub", item[CARD.subtitle]));
+  if (item[CARD.price] != null) {
+    const price = Number(item[CARD.price]);
+    const line = el("div", "price", MONEY(price * (1 - off / 100)));
+    if (off > 0) line.appendChild(el("span", "was", MONEY(price)));
+    div.appendChild(line);
+    if (off > 0) div.appendChild(el("div", "save", "You save " + MONEY(price * off / 100)));
+  }
+  const details = CARD.details.map((c) => item[c]).filter((v) => v != null && v !== "");
+  if (details.length) div.appendChild(el("div", "meta", details.join(" · ")));
+  // A real button, so keyboard and screen-reader users can open the popup too
+  const more = el("button", "info-link", "Dates, ingredients & allergens");
+  more.type = "button";
+  more.setAttribute("aria-label", "Dates, ingredients and allergens for " + name);
+  more.onclick = (e) => { e.stopPropagation(); info(); };
+  div.appendChild(more);
+  for (const c of extras) div.appendChild(el("span", "extra", c + ": " + item[c]));
+
+  if (liveItem(name)) {
+    const button = el("button", "reserve");
+    button.type = "button";
+    button.onclick = (e) => { e.stopPropagation(); togglePick(name); };
+    div.appendChild(button);
+  }
+  if (item[CARD.collectBy] != null || item[CARD.left] != null) {
+    const stub = el("div", "stub");
+    const when = el("div", "when");
+    when.appendChild(el("span", "by", item[CARD.collectBy] ? "Collect by " + item[CARD.collectBy] : ""));
+    const soonText = endsIn(item[CARD.collectBy]);
+    const soon = el("span", "soon" + (soonText ? "" : " hidden"), soonText);
+    soon.dataset.by = item[CARD.collectBy] ?? "";
+    when.appendChild(soon);
+    stub.appendChild(when);
+    stub.appendChild(el("span", "left"));
+    div.appendChild(stub);
+  }
+  paintAction(div);
+  return div;
+}
+
+function paintAction(div) {
+  const name = div.dataset.name;
+  const live = liveItem(name);
+  if (!live) return;
+  const left = Number(live[CARD.left]);
+  const on = isPicked(name);
+  const text = div.querySelector(".left");
+  if (text) { text.textContent = left > 0 ? left + " left" : "Sold out"; text.className = "left" + (left <= 3 ? " low" : ""); }
+  const button = div.querySelector(".reserve");
+  if (button) {
+    button.textContent = on ? "Reserved ✓ Tap to undo" : left > 0 ? "Reserve one" : "Sold out";
+    button.disabled = !on && left <= 0;
+    button.classList.toggle("on", on);
+    button.setAttribute("aria-pressed", String(on));
+  }
+}
+
+function setStock(item, change) {
+  const next = Number(item[CARD.left]) + change;
+  AI.sql.updateRow(item._id, AI.sql.columns.map((c) => (c === CARD.left ? next : item[c])));
+  item[CARD.left] = next;
+}
+
+function togglePick(name) {
+  const item = liveItem(name);
+  if (!item) return;
+  try {
+    if (isPicked(name)) {
+      setStock(item, +1);
+      PICKS = PICKS.filter((p) => p.name !== name);
+    } else {
+      if (Number(item[CARD.left]) <= 0) return;
+      setStock(item, -1);
+      PICKS.push({ name, shop: item[CARD.subtitle], area: item[CARD.pickup], by: item[CARD.collectBy],
+                   price: Math.round(finalPrice(item)), image: item[CARD.image] });
+    }
+  } catch (error) { alert(AI.explain(error)); return; }
+  savePicks();
+  document.querySelectorAll("#grid .card, #resultGrid .card").forEach(paintAction);
+  renderPicks();
+}
+
+let activeCategory = "all", activeDiet = "any", sortBy = "deal";
+const DIETS = ["any", "halal", "vegetarian", "vegan"];
+const DIET_LABEL = { any: "Any diet", halal: "Halal", vegetarian: "Vegetarian", vegan: "Vegan" };
+
+function visibleItems() {
+  const dietOk = (i) => activeDiet === "any" || i[CARD.tag] === activeDiet || (activeDiet === "vegetarian" && i[CARD.tag] === "vegan");
+  const order = {
+    deal: (a, b) => (Number(b[CARD.discount]) || 0) - (Number(a[CARD.discount]) || 0),
+    price: (a, b) => finalPrice(a) - finalPrice(b),
+    soon: (a, b) => String(a[CARD.collectBy]).localeCompare(String(b[CARD.collectBy])),
+  }[sortBy];
+  return ITEMS.filter((i) => (activeCategory === "all" || i[CARD.category] === activeCategory) && dietOk(i)).sort(order);
+}
+
+function chipRow(box, values, current, labelOf, pick, extraClass = "") {
+  box.innerHTML = "";
+  values.forEach((v) => {
+    const chip = el("button", "chip" + (v === current ? " on " + extraClass : ""), labelOf(v));
+    chip.type = "button";
+    chip.setAttribute("aria-pressed", String(v === current));
+    chip.onclick = () => pick(v);
+    box.appendChild(chip);
+  });
+}
+
+function renderCatalogue() {
+  const categories = ["all", ...new Set(ITEMS.map((i) => i[CARD.category]))];
+  chipRow($("chips"), categories, activeCategory, (c) => c, (c) => { activeCategory = c; renderCatalogue(); });
+  chipRow($("diets"), DIETS, activeDiet, (d) => DIET_LABEL[d], (d) => { activeDiet = d; renderCatalogue(); }, "diet-on");
+  const shown = visibleItems();
+  $("grid").innerHTML = "";
+  shown.forEach((item) => $("grid").appendChild(card(item)));
+  $("count").textContent = shown.length + (shown.length === 1 ? " deal" : " deals");
+  $("pickCount").textContent = PICKS.length;
+}
+
+function renderPicks() {
+  $("pickCount").textContent = PICKS.length;
+  const list = $("pickList");
+  list.innerHTML = "";
+  if (!PICKS.length) {
+    $("pickSummary").classList.add("hidden");
+    list.appendChild(el("p", "empty", "Nothing reserved yet. Tap Reserve one on any deal."));
+    return;
+  }
+  PICKS.forEach((p) => {
+    const row = el("div", "pick");
+    row.appendChild(el("div", "e", p.image || "🍽️"));
+    row.appendChild(el("div", "n", p.name));
+    row.appendChild(el("div", "p", MONEY(p.price)));
+    row.appendChild(el("div", "m", [p.shop, p.area, p.by ? "collect by " + p.by : ""].filter(Boolean).join(" · ")));
+    const cancel = el("button", null, "Cancel");
+    cancel.type = "button";
+    cancel.onclick = () => togglePick(p.name);
+    row.appendChild(cancel);
+    list.appendChild(row);
+  });
+  const total = PICKS.reduce((sum, p) => sum + p.price, 0);
+  const earliest = PICKS.map((p) => p.by).filter(Boolean).sort()[0];
+  $("pickSummary").textContent = "Pay " + MONEY(total) + " at pick-up" + (earliest ? ". Collect the first one by " + earliest + "." : ".");
+  $("pickSummary").classList.remove("hidden");
+}
+
+async function search() {
+  const question = $("question").value.trim();
+  if (!question) return;
+  openView("results");
+  $("answer").textContent = "Looking…"; $("resultGrid").innerHTML = ""; $("sqlBox").classList.add("hidden");
+  try {
+    const { answer, items, sql, extras } = await findItems(question);
+    $("answer").textContent = answer;
+    items.forEach((item) => $("resultGrid").appendChild(card(item, extras)));
+    if (sql) { $("sql").textContent = sql; $("sqlBox").classList.remove("hidden"); }
+  } catch (error) { $("answer").textContent = AI.explain(error); }
+}
+
+["Vegan under 150", "Hot meals after 8pm", "Cheapest bakery", "Halal in CBD", "Drinks under 200"].forEach((q) => {
+  const b = el("button", "sg", q);
+  b.type = "button";
+  b.onclick = () => { $("question").value = q; search(); };
+  $("sugg").appendChild(b);
+});
+$("sort").onchange = () => { sortBy = $("sort").value; renderCatalogue(); };
+$("pickBtn").onclick = () => { renderPicks(); openView("pickups"); };
+
+$("ask").onclick = search;
+$("question").onkeydown = (e) => { if (e.key === "Enter") search(); };
+// PWA 4: the phone's Back button closes the popup, then the results (or My pick-ups), instead of the app
+function openView(name) {
+  if (!history.state || history.state.view !== name || history.state.modal) history.pushState({ view: name }, "");
+  show(name);
+}
+window.addEventListener("popstate", () => {
+  const view = (history.state && history.state.view) || "catalogue";
+  // Back from the popup: just close it, without jumping to the top of the page
+  if (hideInfo() && view === currentView) return;
+  show(view);
+});
+$("back").onclick = () => history.back();
+$("backPicks").onclick = () => history.back();
+loadCatalogue();
+
+// Extras: an offline notice and the Install button (Chrome shows it when the app can be installed)
+function showNetwork() { $("netbar").classList.toggle("hidden", navigator.onLine !== false); }
+window.addEventListener("online", showNetwork);
+window.addEventListener("offline", showNetwork);
+showNetwork();
+let installEvent = null;
+window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); installEvent = e; $("install").classList.remove("hidden"); });
+window.addEventListener("appinstalled", () => $("install").classList.add("hidden"));
+$("install").onclick = async () => {
+  if (!installEvent) return;
+  installEvent.prompt();
+  await installEvent.userChoice;
+  installEvent = null;
+  $("install").classList.add("hidden");
+};
+
+// PWA 5: the AI server. The tunnel URL changes every Colab session.
+// It comes from the QR code (?server=...), or the last URL that worked, or the URL box.
+async function connectTo(url, { quiet = false } = {}) {
+  const clean = String(url || "").trim().replace(/\/+$/, "");
+  $("status").textContent = "Connecting…"; $("status").className = "";
+  try {
+    await AI.connect(clean);
+    $("url").value = clean;
+    try { localStorage.setItem("ollama_url", clean); } catch (e) {}
+    $("status").textContent = "AI online"; $("status").className = "good";
+    document.body.classList.add("online"); document.body.classList.remove("show-server");
+    return true;
+  } catch (error) {
+    $("status").textContent = "AI offline"; $("status").className = "bad";
+    document.body.classList.remove("online");
+    if (!quiet) alert(AI.explain(error));
+    return false;
+  }
+}
+
+async function connectFromLink(url) {
+  const clean = String(url || "").trim().replace(/\/+$/, "");
+  try { localStorage.setItem("ollama_url", clean); } catch (e) {}
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    if (await connectTo(clean, { quiet: attempt < 4 })) return;
+    if (attempt < 4) { $("status").textContent = "Retrying…"; await new Promise((wait) => setTimeout(wait, 5000)); }
+  }
+}
+$("connect").onclick = () => connectTo($("url").value);
+$("status").onclick = () => document.body.classList.toggle("show-server");
+
+const fromLink = new URLSearchParams(location.search).get("server");
+let lastURL = "";
+try { lastURL = localStorage.getItem("ollama_url") || ""; } catch (e) {}
+$("url").value = fromLink || lastURL;
+if (fromLink) { history.replaceState(null, "", location.pathname); connectFromLink(fromLink); }
+else if (lastURL) connectTo(lastURL, { quiet: true });
+
+// PWA 6: the service worker makes the app installable and lets it open offline
+if ("serviceWorker" in navigator && window.isSecureContext && location.protocol.startsWith("http"))
+  navigator.serviceWorker.register("sw.js");
+</script>
+</body>
+</html>
